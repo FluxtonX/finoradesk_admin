@@ -55,7 +55,7 @@ beforeAll(async () => {
   db = new PGlite();
   await db.exec(`create role anon;create role authenticated;create role service_role bypassrls;create schema auth;grant usage on schema auth to authenticated,service_role;
  create table auth.users(id uuid primary key,email text,email_confirmed_at timestamptz,created_at timestamptz default now(),last_sign_in_at timestamptz);
- create schema storage;create table storage.buckets(id text primary key,name text,public boolean,file_size_limit bigint,allowed_mime_types text[]);create table storage.objects(id uuid primary key,name text,bucket_id text,owner_id text);create function storage.foldername(text) returns text[] language sql immutable as $$select string_to_array($1,'/')$$;
+ create schema storage;create table storage.buckets(id text primary key,name text,public boolean,file_size_limit bigint,allowed_mime_types text[]);create table storage.objects(id uuid primary key,name text,bucket_id text,owner_id text,metadata jsonb);create function storage.foldername(text) returns text[] language sql immutable as $$select string_to_array($1,'/')$$;
  create function auth.uid() returns uuid language sql stable as $$select nullif(current_setting('request.jwt.claim.sub',true),'')::uuid$$;
  create function auth.jwt() returns jsonb language sql stable as $$select jsonb_build_object('aal',coalesce(current_setting('request.jwt.claim.aal',true),'aal1'))$$;
  insert into auth.users(id,email,email_confirmed_at) values('${root}','root@example.test',now()),('${outsider}','outsider@example.test',now()),('${second}','second@example.test',now());`);
@@ -69,6 +69,8 @@ beforeAll(async () => {
     "202610160016_web_resend.sql",
     "202610160017_web_delivery_finish.sql",
     "202610200018_platform_administration.sql",
+    "202610200019_web_commercial_enforcement.sql",
+    "202612010020_low_audit_fixes.sql",
   ])
     await db.exec(await readFile(`../supabase/migrations/${file}`, "utf8"));
   await db.exec(`grant usage on schema public to service_role;`);
@@ -444,5 +446,151 @@ describe("database-enforced platform administration", () => {
     expect((await listing("invoices", "", 1, "", randomUUID())).total).toBe(0);
     expect((await listing("invoices", "", 1, "", org)).total).toBe(1);
     expect((await listing("audit", "finance.viewed")).total).toBeGreaterThan(0);
+  });
+});
+
+// Migration 020 (low-priority audit fixes), run after the suite above.
+describe("low-priority audit fixes (migration 020)", () => {
+  async function trusted(sql: string, params: unknown[] = []) {
+    await db.exec("reset role");
+    await db.query(sql, params);
+    await actor();
+  }
+  it("rejects member replies to closed tickets in the database", async () => {
+    await trusted(
+      "update public.support_tickets set status='closed' where id=$1",
+      [ticket],
+    );
+    await actor(outsider);
+    const reply = () =>
+      db.query(
+        "insert into public.support_messages(organization_id,ticket_id,body) values($1,$2,'Still broken')",
+        [org, ticket],
+      );
+    await expect(reply()).rejects.toThrow(/row-level security/);
+    await trusted(
+      "update public.support_tickets set status='open' where id=$1",
+      [ticket],
+    );
+    await actor(outsider);
+    await reply();
+    await actor();
+  });
+
+  it("registers receipts with the stored object's size and type", async () => {
+    const object = async (mimetype: string) => {
+      const id = randomUUID();
+      const path = `${org}/${id}/receipt.pdf`;
+      await trusted(
+        "insert into storage.objects(id,name,bucket_id,owner_id,metadata) values($1,$2,'receipts',$3,$4)",
+        [
+          randomUUID(),
+          path,
+          outsider,
+          JSON.stringify({ size: 2048, mimetype }),
+        ],
+      );
+      return { id, path };
+    };
+    const good = await object("application/pdf");
+    await actor(outsider);
+    // The client claims a different type and size; the stored object wins.
+    await db.query(
+      "select public.register_receipt($1,$2,$3,'receipt.pdf','image/png',1)",
+      [org, good.id, good.path],
+    );
+    const saved = await db.query<{ mime: string; size_bytes: number }>(
+      "select mime,size_bytes::int from public.receipts where id=$1",
+      [good.id],
+    );
+    expect(saved.rows[0]).toEqual({
+      mime: "application/pdf",
+      size_bytes: 2048,
+    });
+    await actor();
+    const bad = await object("text/html");
+    await actor(outsider);
+    await expect(
+      db.query(
+        "select public.register_receipt($1,$2,$3,'receipt.pdf','application/pdf',10)",
+        [org, bad.id, bad.path],
+      ),
+    ).rejects.toThrow("JPEG, PNG or PDF");
+    await actor();
+  });
+
+  it("counts pending invitations before any path reactivates a member", async () => {
+    await trusted(
+      `insert into public.web_billing_profiles(organization_id,stripe_customer_id,stripe_subscription_id,plan_id,status,current_period_end)
+       values($1,'cus_admin_test','sub_admin_test','growth','active',now()+interval '1 month')
+       on conflict(organization_id) do update set stripe_subscription_id='sub_admin_test',plan_id='growth',status='active',current_period_end=now()+interval '1 month'`,
+      [org],
+    );
+    await db.exec("reset role");
+    const used = (
+      await db.query<{ n: number }>(
+        `select (select count(*) from public.organization_members where organization_id=$1 and active)
+          + (select count(distinct lower(email)) from public.organization_invitations
+             where organization_id=$1 and accepted_at is null and expires_at>now()) as n`,
+        [org],
+      )
+    ).rows[0].n;
+    await actor();
+    // Fill the remaining growth seats (5) with pending invitations.
+    for (let n = 0; n < 5 - Number(used); n++)
+      await trusted(
+        "insert into public.organization_invitations(organization_id,email,role) values($1,$2,'member')",
+        [org, `pending${n}@example.test`],
+      );
+    const reactivate = () =>
+      mutate("member_access", second, {
+        organization_id: org,
+        role: "member",
+        active: true,
+        expected_role: "viewer",
+        expected_active: false,
+      });
+    await expect(reactivate()).rejects.toThrow("no available seats");
+    await trusted(
+      "delete from public.organization_invitations where organization_id=$1 and email='pending0@example.test'",
+      [org],
+    );
+    await reactivate();
+    // A full plan still lets an invitee accept their own reserved seat.
+    const invitee = randomUUID();
+    await trusted(
+      "insert into auth.users(id,email,email_confirmed_at) values($1,'pending1@example.test',now())",
+      [invitee],
+    );
+    await db.exec("reset role");
+    const token = (
+      await db.query<{ token: string }>(
+        "select token from public.organization_invitations where organization_id=$1 and email='pending1@example.test'",
+        [org],
+      )
+    ).rows[0].token;
+    await actor(invitee);
+    await db.query("select public.accept_invitation($1)", [token]);
+    await actor();
+  });
+
+  it("caps listing counts so large tables are never fully counted", async () => {
+    await trusted(
+      "insert into public.contacts(organization_id,type,name,email) select $1,'customer','Bulk '||g,'' from generate_series(1,10005) g",
+      [org],
+    );
+    const result = (await listing("contacts")) as {
+      total: number;
+      more?: boolean;
+      rows: unknown[];
+    };
+    expect(result.total).toBe(10000);
+    expect(result.more).toBe(true);
+    expect(result.rows).toHaveLength(25);
+    const narrow = (await listing("contacts", "Test customer")) as {
+      total: number;
+      more?: boolean;
+    };
+    expect(narrow.more).toBe(false);
   });
 });

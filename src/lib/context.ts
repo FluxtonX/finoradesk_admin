@@ -53,6 +53,7 @@ export type Row = Record<
 export type Listing = {
   rows: Row[];
   total: number;
+  more?: boolean;
   page: number;
   size: number;
 };

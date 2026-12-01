@@ -67,12 +67,15 @@ export function money(value: unknown) {
 export function Pagination({
   page,
   total,
+  more = false,
   size,
   base,
   params,
 }: {
   page: number;
   total: number;
+  // The server stops counting at 10,000 matches; narrow the search to see the rest.
+  more?: boolean;
   size: number;
   base: string;
   params: Record<string, string | undefined>;
@@ -88,7 +91,7 @@ export function Pagination({
     <nav className="pagination" aria-label="Pagination">
       <span>
         {total
-          ? `${(page - 1) * size + 1}–${Math.min(page * size, total)} of ${total}`
+          ? `${(page - 1) * size + 1}–${Math.min(page * size, total)} of ${total.toLocaleString("en-AU")}${more ? "+" : ""}`
           : "0 records"}
       </span>
       <div>
