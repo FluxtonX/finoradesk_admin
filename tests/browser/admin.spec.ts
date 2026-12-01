@@ -238,3 +238,13 @@ test("keeps mobile navigation accessible and protects privacy completion", async
     page.getByRole("button", { name: "Update request" }),
   ).toBeDisabled();
 });
+
+test("pages send a restrictive content security policy", async ({
+  request,
+}) => {
+  const csp = (await request.get("/login")).headers()[
+    "content-security-policy"
+  ];
+  expect(csp).toContain("frame-ancestors 'none'");
+  expect(csp).toContain(`connect-src 'self' ${fixture}`);
+});
